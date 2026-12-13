@@ -107,13 +107,14 @@ fn bench(pcm: &[u8], rate: u32, iterations: u32) {
     allocated.sort_unstable();
     peak_live.sort_unstable();
     let p50 = durations_us[durations_us.len() / 2];
+    let p90 = durations_us[(durations_us.len() * 90 / 100).min(durations_us.len() - 1)];
     let p95 = durations_us[(durations_us.len() * 95 / 100).min(durations_us.len() - 1)];
     let mean = durations_us.iter().sum::<u64>() / durations_us.len() as u64;
     println!("input: {} bytes @ {} Hz", pcm.len(), rate);
     println!("signature: {} chars", warmup.len());
     println!("iterations: {iterations}");
     println!(
-        "time us: min={} p50={p50} p95={p95} mean={mean} max={}",
+        "time us: min={} p50={p50} p90={p90} p95={p95} mean={mean} max={}",
         durations_us[0],
         durations_us[durations_us.len() - 1]
     );
