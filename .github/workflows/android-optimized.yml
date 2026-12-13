@@ -1,0 +1,349 @@
+name: Android Optimized Build
+
+# Fork-owned CI. It builds a minified release APK and AAB, runs the project's
+# Android checks, and uploads packages as workflow artifacts. It never creates
+# releases, pushes tags or publishes builds. Signing is optional and read-only:
+# without secrets the artifacts are explicitly marked as unsigned.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_checks:
+        description: Run ktlint, Android unit tests and lint before packaging
+        type: boolean
+        default: true
+      upload_artifacts:
+        description: Upload the APK, AAB, mapping and size report
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'androidApp/**'
+      - 'shared/**'
+      - 'opusDecoder/**'
+      - 'listenTogetherProto/**'
+      - 'metroproto/**'
+      - 'gradle/**'
+      - 'gradle.properties'
+      - 'settings.gradle.kts'
+      - 'build.gradle.kts'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - '.github/workflows/android-optimized.yml'
+      - '.github/actions/prepare-ci-gradle/**'
+      - '.github/actions/prepare-android-signing/**'
+      - 'scripts/android_release_report.py'
+      - 'scripts/collect_android_apks.py'
+      - 'scripts/check_compose_resource_escapes.py'
+      - 'scripts/test_generate_android_strings.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-optimized-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify Android sources
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (github.event_name != 'workflow_dispatch' || inputs.run_checks) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: platform-tools
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: android-optimized-verify
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          persist-configuration-cache: 'true'
+
+      - name: Validate repository scripts
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/android_release_report.py scripts/collect_android_apks.py
+          python3 scripts/check_compose_resource_escapes.py
+          python3 -m unittest discover -s scripts -p 'test_collect_android_apks.py'
+          python3 scripts/test_generate_android_strings.py
+
+      - name: Run Android verification
+        run: |
+          set -euo pipefail
+          ./gradlew \
+            :androidApp:lintDebug \
+            :androidApp:testDebugUnitTest \
+            :shared:testAndroidHostTest \
+            :androidApp:ktlintCheck \
+            --no-daemon --max-workers=4 \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
+      - name: Upload lint report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-optimized-lint-${{ github.run_number }}
+          path: androidApp/build/reports/lint*
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build:
+    name: Build release APK and AAB
+    # Runs independently so packaging still produces an artifact when checks are
+    # disabled manually. A green workflow requires both jobs to succeed.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Resolve build metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^appVersion=//p' gradle.properties | head -n 1)"
+          version_code="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' androidApp/build.gradle.kts | head -n 1)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9._-]*)?(\+[0-9A-Za-z.-]+)?$ ]] || {
+            echo "Invalid appVersion: $version" >&2
+            exit 1
+          }
+          [[ -n "$version_code" ]] || { echo "Unable to read versionCode" >&2; exit 1; }
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'version_code=%s\n' "$version_code" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: platform-tools
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          # Release reads optional integration credentials at configuration time.
+          cache-scope: android-optimized-release
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          persist-configuration-cache: 'false'
+
+      - name: Install Android NDK and CMake
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platform-tools" "ndk;30.0.16248370" "cmake;4.1.2"
+
+      - name: Prepare optional Android signing
+        id: signing
+        uses: ./.github/actions/prepare-android-signing
+        env:
+          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Build release artifacts
+        env:
+          # Do not pass signing to Gradle: the APK is compressed before signing,
+          # so it must leave Gradle unsigned. Artifacts are signed below instead.
+          # Optional integrations. Set both LYPRIO values or neither; the build
+          # validates the pair.
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
+          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
+        run: |
+          set -euo pipefail
+          ./gradlew \
+            :androidApp:assembleRelease \
+            :androidApp:bundleRelease \
+            --no-daemon --max-workers=4 --no-configuration-cache \
+            -x :androidApp:lintVitalRelease \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
+      - name: Package release artifacts
+        id: package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGNING_AVAILABLE: ${{ steps.signing.outputs.signing_available }}
+          KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # Validate that Gradle emitted exactly one universal release APK whose
+          # version matches gradle.properties, then rename it for this fork.
+          python3 scripts/collect_android_apks.py \
+            androidApp/build/outputs/apk/release dist "$VERSION" release
+          if [[ "$SIGNING_AVAILABLE" == "true" ]]; then
+            apk_name="metrolist-rust-release.apk"
+          else
+            apk_name="metrolist-rust-release-unsigned.apk"
+          fi
+          mv dist/Metrolist.apk "dist/$apk_name"
+          apk="dist/$apk_name"
+
+          aab_source="$(find androidApp/build/outputs/bundle/release -maxdepth 1 -name '*.aab' -print -quit)"
+          [[ -n "$aab_source" && -f "$aab_source" ]] || { echo "Missing release AAB" >&2; exit 1; }
+          aab="dist/metrolist-rust-release.aab"
+          cp "$aab_source" "$aab"
+
+          cp androidApp/build/outputs/mapping/release/mapping.txt dist/metrolist-rust-mapping.txt
+          if [[ -f androidApp/build/outputs/mapping/release/resources.txt ]]; then
+            cp androidApp/build/outputs/mapping/release/resources.txt dist/metrolist-rust-resources.txt
+          fi
+          symbols_source="androidApp/build/outputs/native-debug-symbols/release/native-debug-symbols.zip"
+          if [[ -f "$symbols_source" ]]; then
+            cp "$symbols_source" dist/metrolist-rust-native-debug-symbols.zip
+          fi
+
+          # zipalign -z must run before signing; it recompresses entries and would
+          # invalidate a signature produced by Gradle.
+          raw_size="$(stat -c '%s' "$apk")"
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "$build_tools/zipalign" -z 4 -f "$apk" "$RUNNER_TEMP/aligned.apk"
+          mv "$RUNNER_TEMP/aligned.apk" "$apk"
+          built_size="$(stat -c '%s' "$apk")"
+
+          if [[ "$SIGNING_AVAILABLE" == "true" ]]; then
+            "$build_tools/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD \
+              --key-pass env:KEY_PASSWORD \
+              --v4-signing-enabled false \
+              "$apk"
+            "$build_tools/apksigner" verify --verbose --print-certs "$apk" > dist/apk-signature.txt
+            # Let jarsigner pick the signature algorithm from the key type
+            # (RSA/EC) so a non-RSA upload key still works.
+            jarsigner \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass:env KEYSTORE_PASSWORD \
+              -keypass:env KEY_PASSWORD \
+              "$aab" "$KEY_ALIAS"
+            jarsigner -verify "$aab" > dist/aab-signature.txt 2>&1
+          else
+            printf 'APK sin firmar: no hay secretos de firma configurados.\n' > dist/apk-signature.txt
+            printf 'AAB sin firmar: no hay secretos de firma configurados.\n' > dist/aab-signature.txt
+          fi
+
+          "$build_tools/zipalign" -c 4 "$apk"
+          "$build_tools/aapt2" dump badging "$apk" > dist/aapt2-badging.txt
+
+          {
+            printf 'Gradle APK: %s bytes\n' "$raw_size"
+            printf 'zipalign -z 4 APK: %s bytes\n' "$built_size"
+            awk -v before="$raw_size" -v after="$built_size" 'BEGIN {
+              saved = before - after
+              percent = before > 0 ? (100.0 * saved / before) : 0.0
+              printf "Diferencia: %d bytes (%.2f%%)\n", saved, percent
+            }'
+          } > dist/size-steps.txt
+
+          printf 'apk_name=%s\n' "$apk_name" >> "$GITHUB_OUTPUT"
+          printf 'signed=%s\n' "$SIGNING_AVAILABLE" >> "$GITHUB_OUTPUT"
+
+      - name: Analyze APK with apkanalyzer
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          apkanalyzer="$(find "$ANDROID_HOME" -path '*/cmdline-tools/*/bin/apkanalyzer' -type f | sort -V | tail -n 1)"
+          [[ -x "$apkanalyzer" ]] || { echo "apkanalyzer not found" >&2; exit 1; }
+          apk="dist/${{ steps.package.outputs.apk_name }}"
+          "$apkanalyzer" apk file-size "$apk" > dist/apkanalyzer-file-size.txt
+          "$apkanalyzer" apk download-size "$apk" > dist/apkanalyzer-download-size.txt
+          "$apkanalyzer" apk summary "$apk" > dist/apkanalyzer-summary.txt
+
+      - name: Estimate AAB download size with bundletool
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # Optional measurement only. The generated APK set is signed with a
+          # throwaway debug key by bundletool and is never uploaded.
+          curl -fsSL -o "$RUNNER_TEMP/bundletool.jar" \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          printf '%s  %s\n' \
+            'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29' \
+            "$RUNNER_TEMP/bundletool.jar" | sha256sum -c -
+          java -jar "$RUNNER_TEMP/bundletool.jar" build-apks \
+            --bundle=dist/metrolist-rust-release.aab \
+            --output="$RUNNER_TEMP/app.apks" \
+            --overwrite
+          java -jar "$RUNNER_TEMP/bundletool.jar" get-size total \
+            --apks="$RUNNER_TEMP/app.apks" \
+            --dimensions=ALL > dist/bundletool-size.txt
+
+      - name: Write size report and checksums
+        id: report
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          SIGNED: ${{ steps.package.outputs.signed }}
+          APK_NAME: ${{ steps.package.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          export BUILD_JDK="$(java -version 2>&1 | head -n 1)"
+          export BUILD_GRADLE="$(sed -n 's/.*gradle-\([0-9][0-9.]*\)-bin.zip.*/\1/p' gradle/wrapper/gradle-wrapper.properties | head -n 1)"
+          export BUILD_AGP="$(sed -n 's/^androidGradlePlugin = "\(.*\)"/\1/p' gradle/libs.versions.toml | head -n 1)"
+          export BUILD_KOTLIN="$(sed -n 's/^kotlin = "\(.*\)"/\1/p' gradle/libs.versions.toml | head -n 1)"
+          export BUILD_NDK="$(sed -n 's/^androidNdk = "\(.*\)"/\1/p' gradle/libs.versions.toml | head -n 1)"
+          export BUILD_CMAKE="$(sed -n 's/^val opusCmakeVersion = "\(.*\)"/\1/p' opusDecoder/build.gradle.kts | head -n 1)"
+          export BUILD_ABIS="arm64-v8a,armeabi-v7a"
+
+          report_args=()
+          if [[ -f dist/metrolist-rust-resources.txt ]]; then
+            report_args+=(--resources-report dist/metrolist-rust-resources.txt)
+          fi
+
+          python3 scripts/android_release_report.py \
+            --dist dist \
+            --version "$VERSION" \
+            --version-code "$VERSION_CODE" \
+            --signed "$SIGNED" \
+            --apk "$APK_NAME" \
+            --aab metrolist-rust-release.aab \
+            --mapping dist/metrolist-rust-mapping.txt \
+            --expected-package com.metrolist.music \
+            --expected-version "$VERSION" \
+            --expected-version-code "$VERSION_CODE" \
+            --expected-min-sdk 24 \
+            --expected-target-sdk 37 \
+            "${report_args[@]}"
+
+      - name: Publish size report
+        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
+        run: cat dist/SIZE-REPORT.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload optimized Android artifacts
+        if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: metrolist-rust-android-${{ steps.meta.outputs.version }}-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
