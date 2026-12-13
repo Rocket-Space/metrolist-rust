@@ -2767,8 +2767,10 @@ internal fun InnerTube.SessionSnapshot.homeCacheSessionKey(): String =
         ),
     )
 
-internal fun HomeViewModel.HomeUiState.withoutHiddenHomeItems(filter: HomeContentFilter): HomeViewModel.HomeUiState =
-    copy(
+internal fun HomeViewModel.HomeUiState.withoutHiddenHomeItems(filter: HomeContentFilter): HomeViewModel.HomeUiState {
+    // Nothing hidden: the filter would only copy every list in the home feed unchanged.
+    if (filter.isEmpty) return this
+    return copy(
         data = data?.let(filter::filterSections),
         discoverySections = filter.filterSections(discoverySections),
         trending = filter.filterItems(trending),
@@ -2789,6 +2791,7 @@ internal fun HomeViewModel.HomeUiState.withoutHiddenHomeItems(filter: HomeConten
             },
         sections = filter.filterSections(sections),
     )
+}
 
 /**
  * Classic (13.x) Quick picks: songs related to what you played recently plus a few forgotten

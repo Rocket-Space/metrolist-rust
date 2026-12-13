@@ -1326,15 +1326,17 @@ internal suspend fun contentMatchedSongIds(
         val normalized = term.normalizeForSearch()
         if (normalized.isEmpty()) return@withContext emptyList()
         val comparator =
-            compareBy<SongSearchRow> { (it.customTitle ?: it.title).lowercase() }
+            compareBy<Pair<String, SongSearchRow>> { it.first }
                 .let { if (descending) it.reversed() else it }
-                .thenBy { it.id }
+                .thenBy { it.second.id }
         database
             .dao()
             .librarySongSearchRows()
             .filter { it.matchesNormalizedQuery(normalized) }
+            // H2.2: compute the lowercase sort key once per row instead of once per comparison.
+            .map { (it.customTitle ?: it.title).lowercase() to it }
             .sortedWith(comparator)
-            .map { it.id }
+            .map { it.second.id }
     }
 
 internal suspend fun hydrateContentMatchedSongs(

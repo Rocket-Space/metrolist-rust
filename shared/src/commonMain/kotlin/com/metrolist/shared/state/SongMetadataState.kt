@@ -2,6 +2,8 @@ package com.metrolist.shared.state
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.model.ArtistTiny
 import com.metrolist.shared.model.SongItem
@@ -119,11 +121,7 @@ object SongMetadataState {
                     }.collect { collected ->
                         synchronized(snapshotLock) {
                             if (generation != bindingGeneration || this@SongMetadataState.database !== database) return@synchronized
-                            val reset =
-                                snapshot.value.values.mapValues { (_, value) ->
-                                    value.copy(customTitle = null, customArtist = null)
-                                }
-                            val updated = collected.copy(values = reset + collected.values)
+                            val updated = collected.copy(values = mergeDisplayMetadata(snapshot.value.values, collected.values))
                             if (snapshot.value != updated) {
                                 mutableSnapshot.value = updated
                                 _revision.value++
@@ -141,6 +139,22 @@ object SongMetadataState {
                 }
             }
         }
+    }
+
+    // H2.2: entries whose custom metadata disappeared must fall back to canonical values,
+    // but copying every entry on each Room emission is wasted work. When no id was
+    // removed, the fresh map is already the exact result.
+    private fun mergeDisplayMetadata(
+        previous: Map<String, SongDisplayMetadata>,
+        fresh: Map<String, SongDisplayMetadata>,
+    ): Map<String, SongDisplayMetadata> {
+        if (previous.keys.all { it in fresh }) return fresh
+        val merged = HashMap<String, SongDisplayMetadata>(previous.size + fresh.size)
+        for ((id, value) in previous) {
+            if (id !in fresh) merged[id] = value.copy(customTitle = null, customArtist = null)
+        }
+        merged.putAll(fresh)
+        return merged
     }
 
     fun publish(
@@ -166,13 +180,20 @@ object SongMetadataState {
                 } else {
                     metadata
                 }
-            mutableSnapshot.update { it.copy(values = it.values + (song.id to published)) }
-            _revision.value++
+            if (snapshot.value.values[song.id] != published) {
+                mutableSnapshot.update { it.copy(values = it.values + (song.id to published)) }
+                _revision.value++
+            }
         }
     }
 
     @Composable
-    fun displayed(song: SongItem): SongItem = apply(song, snapshot.collectAsState().value)
+    fun displayed(song: SongItem): SongItem {
+        val current = snapshot.collectAsState()
+        // H2.1: derive per row so a snapshot emission only recomposes rows whose
+        // displayed SongItem actually changes.
+        return remember(song) { derivedStateOf { apply(song, current.value) } }.value
+    }
 
     fun apply(song: SongItem): SongItem = apply(song, synchronized(snapshotLock) { snapshot.value })
 
@@ -192,7 +213,12 @@ object SongMetadataState {
     }
 
     @Composable
-    fun isInLibraryAsState(song: SongItem): Boolean = isInLibrary(song, snapshot.collectAsState().value)
+    fun isInLibraryAsState(song: SongItem): Boolean {
+        val current = snapshot.collectAsState()
+        return remember(song.id, song.libraryRemoveToken) {
+            derivedStateOf { isInLibrary(song, current.value) }
+        }.value
+    }
 
     fun isInLibrary(song: SongItem): Boolean = isInLibrary(song, synchronized(snapshotLock) { snapshot.value })
 

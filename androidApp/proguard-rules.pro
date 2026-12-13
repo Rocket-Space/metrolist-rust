@@ -24,3 +24,8 @@
 -keepclassmembers class rikka.shizuku.Shizuku {
     private static rikka.shizuku.ShizukuRemoteProcess newProcess(java.lang.String[], java.lang.String[], java.lang.String);
 }
+
+# JNI: the Rust engine resolves NativeFingerprint by class and method name.
+# Obfuscation is currently disabled, but keep this explicit so enabling it later cannot
+# silently break the native bridge (native/metrolist-engine/src/jni_bridge.rs).
+-keep class com.metrolist.android.recognition.NativeFingerprint { *; }

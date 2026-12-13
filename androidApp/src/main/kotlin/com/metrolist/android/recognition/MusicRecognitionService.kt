@@ -139,9 +139,19 @@ object MusicRecognitionService : KoinComponent {
                     return@withContext RecognitionStatus.Ready.also { _status.value = it }
                 }
                 _status.value = RecognitionStatus.Processing
-                val resampled = RecognitionAudio.resample16BitMono(audio, INPUT_SAMPLE_RATE, FINGERPRINT_SAMPLE_RATE)
-                val signature = ShazamSignatureGenerator.fromI16(resampled)
-                val sampleDurationMs = (resampled.size / 2) * 1000L / FINGERPRINT_SAMPLE_RATE
+                // Rust engine first (one JNI call per recognition); the Kotlin implementation
+                // remains the reference and the fallback for unsupported ABIs or failures.
+                val nativeSignature = NativeFingerprint.fingerprint(audio, INPUT_SAMPLE_RATE)
+                val signature: String
+                val sampleDurationMs: Long
+                if (nativeSignature != null) {
+                    signature = nativeSignature
+                    sampleDurationMs = (audio.size / 2) * 1000L / INPUT_SAMPLE_RATE
+                } else {
+                    val resampled = RecognitionAudio.resample16BitMono(audio, INPUT_SAMPLE_RATE, FINGERPRINT_SAMPLE_RATE)
+                    signature = ShazamSignatureGenerator.fromI16(resampled)
+                    sampleDurationMs = (resampled.size / 2) * 1000L / FINGERPRINT_SAMPLE_RATE
+                }
                 val result = ShazamRecognitionClient.recognize(signature, sampleDurationMs).getOrThrow()
                 if (cancelRequested) {
                     return@withContext RecognitionStatus.Ready.also { _status.value = it }

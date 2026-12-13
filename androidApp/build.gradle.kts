@@ -9,16 +9,21 @@ import com.android.build.api.instrumentation.InstrumentationScope
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.IgnoreEmptyDirectories
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.testing.Test
+import org.gradle.process.ExecOperations
 import org.objectweb.asm.ClassVisitor
 import org.objectweb.asm.MethodVisitor
 import org.objectweb.asm.Opcodes
@@ -26,6 +31,7 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.util.Locale
 import java.util.zip.ZipFile
+import javax.inject.Inject
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.TransformerFactory
 import javax.xml.transform.dom.DOMSource
@@ -176,6 +182,86 @@ abstract class NavDisplayZIndexFallback : AsmClassVisitorFactory<Instrumentation
     override fun isInstrumentable(classData: ClassData): Boolean =
         classData.className.startsWith("androidx.navigation3.ui.NavDisplayKt__NavDisplayKt")
 }
+
+// Cross-compiles the Rust engine (native/metrolist-engine) for the packaged ABIs.
+// Like :opusDecoder:buildOpusJni this is cacheable: without source, toolchain or ABI
+// changes Gradle restores the .so files from the build cache and no Rust/NDK is needed.
+// Rust itself must be on PATH; CI installs the pinned toolchain before invoking Gradle.
+@CacheableTask
+abstract class BuildRustJni
+    @Inject
+    constructor(
+        private val exec: ExecOperations,
+        private val fs: FileSystemOperations,
+    ) : DefaultTask() {
+        @get:InputFiles
+        @get:PathSensitive(PathSensitivity.RELATIVE)
+        @get:IgnoreEmptyDirectories
+        abstract val rustSources: ConfigurableFileCollection
+
+        @get:Input
+        abstract val abis: ListProperty<String>
+
+        @get:Input
+        abstract val ndkVersion: Property<String>
+
+        @get:Input
+        abstract val minSdk: Property<Int>
+
+        @get:Internal
+        abstract val crateDirectory: DirectoryProperty
+
+        @get:Internal
+        abstract val sdkDirectory: DirectoryProperty
+
+        @get:Internal
+        abstract val workDirectory: DirectoryProperty
+
+        @get:OutputDirectory
+        abstract val outputDirectory: DirectoryProperty
+
+        @TaskAction
+        fun build() {
+            val sdk = sdkDirectory.get().asFile
+            val ndk = sdk.resolve("ndk/${ndkVersion.get()}")
+            require(ndk.isDirectory) { "NDK ${ndkVersion.get()} is required to build the Rust engine" }
+            val hostTag =
+                when {
+                    System.getProperty("os.name").startsWith("Windows") -> "windows-x86_64"
+                    System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64"
+                    else -> "linux-x86_64"
+                }
+            val toolchain = ndk.resolve("toolchains/llvm/prebuilt/$hostTag/bin")
+            val cargoTargetDir = workDirectory.get().asFile
+            fs.delete { delete(outputDirectory) }
+            for (abi in abis.get()) {
+                val triple =
+                    when (abi) {
+                        "arm64-v8a" -> "aarch64-linux-android"
+                        "armeabi-v7a" -> "armv7-linux-androideabi"
+                        else -> error("Unsupported Rust ABI: $abi")
+                    }
+                val clangPrefix = if (abi == "arm64-v8a") "aarch64-linux-android" else "armv7a-linux-androideabi"
+                val clang = toolchain.resolve("$clangPrefix${minSdk.get()}-clang")
+                require(clang.isFile) { "Missing NDK clang: $clang" }
+                exec.exec {
+                    workingDir = crateDirectory.get().asFile
+                    environment("CARGO_TARGET_DIR", cargoTargetDir.absolutePath)
+                    environment("CARGO_TARGET_${triple.uppercase().replace('-', '_')}_LINKER", clang.absolutePath)
+                    // Android 15+ (targetSdk 37) requires 16 KB page compatibility on arm64.
+                    environment(
+                        "RUSTFLAGS",
+                        "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384",
+                    )
+                    commandLine("cargo", "build", "--release", "--locked", "--lib", "--target", triple)
+                }
+                fs.copy {
+                    from(cargoTargetDir.resolve("$triple/release/libmetrolist_engine.so"))
+                    into(outputDirectory.get().asFile.resolve(abi))
+                }
+            }
+        }
+    }
 
 plugins {
     alias(libs.plugins.android.application)
@@ -414,9 +500,28 @@ val generateAndroidStrings =
         outputDirectory.set(layout.buildDirectory.dir("generated/androidStrings/res"))
     }
 
+val rustAbis = listOf("arm64-v8a", "armeabi-v7a")
+
+val buildRustJni =
+    tasks.register<BuildRustJni>("buildRustJni") {
+        crateDirectory.set(rootProject.layout.projectDirectory.dir("native/metrolist-engine"))
+        rustSources.from(
+            rootProject.fileTree("native/metrolist-engine") {
+                include("src/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.rs")
+            },
+        )
+        abis.set(rustAbis)
+        ndkVersion.set(libs.versions.androidNdk.get())
+        minSdk.set(24)
+        sdkDirectory.set(androidComponents.sdkComponents.sdkDirectory)
+        workDirectory.set(layout.buildDirectory.dir("rust-cargo"))
+        outputDirectory.set(layout.buildDirectory.dir("rust-jniLibs"))
+    }
+
 androidComponents {
     onVariants { variant ->
         variant.sources.res?.addGeneratedSourceDirectory(generateAndroidStrings, GenerateAndroidStringsTask::outputDirectory)
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(buildRustJni, BuildRustJni::outputDirectory)
         variant.instrumentation.transformClassesWith(NavDisplayZIndexFallback::class.java, InstrumentationScope.ALL) {}
         variant.instrumentation.setAsmFramesComputationMode(FramesComputationMode.COMPUTE_FRAMES_FOR_INSTRUMENTED_METHODS)
     }

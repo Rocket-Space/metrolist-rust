@@ -96,3 +96,6 @@ HANDOFF.md
 .opencode
 .mcp.json
 /*.flatpak
+
+# Rust engine build output
+native/metrolist-engine/target/

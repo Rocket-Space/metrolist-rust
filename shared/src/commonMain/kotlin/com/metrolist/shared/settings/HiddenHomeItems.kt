@@ -45,6 +45,8 @@ class HomeContentFilter(
     private val podcastIds =
         items.filter { it.type == HiddenLibraryItemType.PODCAST }.mapTo(mutableSetOf()) { it.id.removePrefix("VL") }
 
+    val isEmpty: Boolean = artistIds.isEmpty() && podcastIds.isEmpty()
+
     private fun hidesArtist(artist: ArtistTiny?): Boolean =
         artist != null &&
             if (artist.id.isNullOrBlank()) {
@@ -84,10 +86,14 @@ class HomeContentFilter(
             }
         }
 
-    fun <T : YTItem> filterItems(items: List<T>): List<T> = items.filterNot(::hides)
+    fun <T : YTItem> filterItems(items: List<T>): List<T> {
+        if (isEmpty) return items
+        return items.filterNot(::hides)
+    }
 
-    fun filterSections(sections: List<HomeSection>): List<HomeSection> =
-        sections.mapNotNull { section ->
+    fun filterSections(sections: List<HomeSection>): List<HomeSection> {
+        if (isEmpty) return sections
+        return sections.mapNotNull { section ->
             if (section.browseId in artistIds || section.headerBrowseId in artistIds ||
                 hidesPodcast(section.browseId) || hidesPodcast(section.headerBrowseId)
             ) {
@@ -96,4 +102,5 @@ class HomeContentFilter(
             val items = filterItems(section.items)
             if (items.isEmpty() && section.continuation == null) null else section.copy(items = items)
         }
+    }
 }

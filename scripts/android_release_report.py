@@ -154,7 +154,7 @@ def validate_badging(
     checks.append(f"versionCode={version_code}")
     checks.append(f"versionName={version_name}")
 
-    sdk = re.search(r"^sdkVersion:'([^']+)'", badging, re.M)
+    sdk = re.search(r"^(?:sdkVersion|minSdkVersion):'([^']+)'", badging, re.M)
     target = re.search(r"^targetSdkVersion:'([^']+)'", badging, re.M)
     if not sdk or sdk.group(1) != expected_min_sdk:
         raise ReportError(f"minSdkVersion is {sdk.group(1) if sdk else 'missing'!r}, expected {expected_min_sdk!r}")

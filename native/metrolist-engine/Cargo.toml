@@ -1,0 +1,25 @@
+[package]
+name = "metrolist-engine"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Native DSP engine for Metrolist (audio fingerprinting, resampling)"
+publish = false
+
+[lib]
+name = "metrolist_engine"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "metrolist-fingerprint"
+path = "src/bin/metrolist-fingerprint.rs"
+
+[dependencies]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

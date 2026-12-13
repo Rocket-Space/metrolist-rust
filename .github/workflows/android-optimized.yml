@@ -24,6 +24,7 @@ on:
     paths:
       - 'androidApp/**'
       - 'shared/**'
+      - 'native/**'
       - 'opusDecoder/**'
       - 'listenTogetherProto/**'
       - 'metroproto/**'
@@ -107,6 +108,47 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  rust:
+    name: Verify Rust engine
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.100.1
+          cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/metrolist-engine/target
+          key: rust-engine-${{ runner.os }}-${{ hashFiles('native/metrolist-engine/Cargo.lock') }}
+          restore-keys: rust-engine-${{ runner.os }}-
+
+      - name: Check formatting
+        working-directory: native/metrolist-engine
+        run: cargo fmt --check
+
+      - name: Run clippy
+        working-directory: native/metrolist-engine
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        # Includes the Kotlin-generated golden signatures in tests/fixtures.
+        working-directory: native/metrolist-engine
+        run: cargo test --locked
+
   build:
     name: Build release APK and AAB
     # Runs independently so packaging still produces an artifact when checks are
@@ -154,6 +196,14 @@ jobs:
         run: |
           set -euo pipefail
           sdkmanager --install "platform-tools" "ndk;30.0.16248370" "cmake;4.1.2"
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal \
+            --target aarch64-linux-android,armv7-linux-androideabi
+          rustup default 1.100.1
+          cargo --version
 
       - name: Prepare optional Android signing
         id: signing
@@ -267,6 +317,39 @@ jobs:
 
           printf 'apk_name=%s\n' "$apk_name" >> "$GITHUB_OUTPUT"
           printf 'signed=%s\n' "$SIGNING_AVAILABLE" >> "$GITHUB_OUTPUT"
+
+      - name: Write artifact checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.apk *.aab > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Verify Rust native libraries
+        run: |
+          set -euo pipefail
+          apk="dist/${{ steps.package.outputs.apk_name }}"
+          ndk="$ANDROID_HOME/ndk/30.0.16248370"
+          readelf="$(find "$ndk" -path '*/llvm-readelf' -type f | head -n 1)"
+          [[ -x "$readelf" ]] || { echo "llvm-readelf not found in NDK" >&2; exit 1; }
+          for abi in arm64-v8a armeabi-v7a; do
+            unzip -l "$apk" | grep -q "lib/$abi/libmetrolist_engine.so" || {
+              echo "APK is missing libmetrolist_engine.so for $abi" >&2
+              exit 1
+            }
+          done
+          tmp="$(mktemp -d)"
+          unzip -o "$apk" 'lib/arm64-v8a/libmetrolist_engine.so' -d "$tmp" > /dev/null
+          so="$tmp/lib/arm64-v8a/libmetrolist_engine.so"
+          echo "libmetrolist_engine.so arm64: $(stat -c '%s' "$so") bytes"
+          alignments="$("$readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }' | sort -u | tr '\n' ' ')"
+          echo "arm64 LOAD alignments: $alignments"
+          python3 -c '
+          import sys
+          values = [int(v, 16) for v in sys.argv[1].split()]
+          if not values or any(v % 0x4000 for v in values):
+              raise SystemExit(f"16 KB page alignment check failed: {values}")
+          ' "$alignments"
 
       - name: Analyze APK with apkanalyzer
         continue-on-error: true

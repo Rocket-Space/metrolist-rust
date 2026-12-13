@@ -1,5 +1,8 @@
 package com.metrolist.shared.utils
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+
 internal expect fun decomposeCanonical(text: String): String
 
 internal expect fun composeCanonical(text: String): String
@@ -102,7 +105,30 @@ internal fun String.normalizeForSearchWithSourceRanges(): NormalizedSearchText {
 }
 
 fun String.containsNormalized(normalizedQuery: String): Boolean =
-    normalizedQuery.isEmpty() || normalizeForSearch().contains(normalizedQuery)
+    normalizedQuery.isEmpty() || normalizeForSearchCached().contains(normalizedQuery)
+
+// H2.2: search normalizes every field of every row on each keystroke. The result only
+// depends on the raw string, so memoize it in a small bounded FIFO cache instead of
+// re-normalizing the same titles/artists across queries. Memory is capped and the
+// behaviour is identical to normalizeForSearch.
+private const val SEARCH_NORMALIZATION_CACHE_MAX_ENTRIES = 2048
+private const val SEARCH_NORMALIZATION_CACHE_MAX_LENGTH = 256
+private val searchNormalizationLock = SynchronizedObject()
+private val searchNormalizationCache = LinkedHashMap<String, String>()
+
+private fun String.normalizeForSearchCached(): String {
+    if (length > SEARCH_NORMALIZATION_CACHE_MAX_LENGTH) return normalizeForSearch()
+    val cached = synchronized(searchNormalizationLock) { searchNormalizationCache[this] }
+    if (cached != null) return cached
+    val normalized = normalizeForSearch()
+    synchronized(searchNormalizationLock) {
+        if (searchNormalizationCache.size >= SEARCH_NORMALIZATION_CACHE_MAX_ENTRIES) {
+            searchNormalizationCache.keys.firstOrNull()?.let { searchNormalizationCache.remove(it) }
+        }
+        searchNormalizationCache[this] = normalized
+    }
+    return normalized
+}
 
 private fun StringBuilder.appendFoldedWithoutMarks(decomposed: String) {
     var i = 0

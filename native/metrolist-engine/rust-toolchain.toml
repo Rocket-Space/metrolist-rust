@@ -1,0 +1,4 @@
+[toolchain]
+# Keep in sync with the Rust version already cached for the desktop WebView build
+# (.github/actions/cache-rust-toolchain) and with CI. Android targets are added in CI.
+channel = "1.100.1"
