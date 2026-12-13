@@ -99,3 +99,6 @@ HANDOFF.md
 
 # Rust engine build output
 native/metrolist-engine/target/
+# The repo-wide bin/ rule ignores prebuilt desktop binaries; Rust source lives here.
+!native/metrolist-engine/src/bin/
+!native/metrolist-engine/src/bin/**

@@ -483,23 +483,6 @@ android {
     }
 }
 
-val generateAndroidStrings =
-    tasks.register<GenerateAndroidStringsTask>("generateAndroidStrings") {
-        catalogDirectory.set(rootProject.layout.projectDirectory.dir("shared/src/commonMain/composeResources"))
-        sources.from(
-            fileTree("src") {
-                include("**/*.kt", "**/*.xml")
-                exclude("test/**", "androidTest/**")
-            },
-        )
-        sources.from(
-            rootProject.fileTree("shared/src/androidMain") {
-                include("**/*.kt", "**/*.xml")
-            },
-        )
-        outputDirectory.set(layout.buildDirectory.dir("generated/androidStrings/res"))
-    }
-
 val rustAbis = listOf("arm64-v8a", "armeabi-v7a")
 
 val buildRustJni =
@@ -516,6 +499,23 @@ val buildRustJni =
         sdkDirectory.set(androidComponents.sdkComponents.sdkDirectory)
         workDirectory.set(layout.buildDirectory.dir("rust-cargo"))
         outputDirectory.set(layout.buildDirectory.dir("rust-jniLibs"))
+    }
+
+val generateAndroidStrings =
+    tasks.register<GenerateAndroidStringsTask>("generateAndroidStrings") {
+        catalogDirectory.set(rootProject.layout.projectDirectory.dir("shared/src/commonMain/composeResources"))
+        sources.from(
+            fileTree("src") {
+                include("**/*.kt", "**/*.xml")
+                exclude("test/**", "androidTest/**")
+            },
+        )
+        sources.from(
+            rootProject.fileTree("shared/src/androidMain") {
+                include("**/*.kt", "**/*.xml")
+            },
+        )
+        outputDirectory.set(layout.buildDirectory.dir("generated/androidStrings/res"))
     }
 
 androidComponents {

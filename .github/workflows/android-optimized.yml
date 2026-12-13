@@ -330,8 +330,9 @@ jobs:
           set -euo pipefail
           apk="dist/${{ steps.package.outputs.apk_name }}"
           ndk="$ANDROID_HOME/ndk/30.0.16248370"
-          readelf="$(find "$ndk" -path '*/llvm-readelf' -type f | head -n 1)"
-          [[ -x "$readelf" ]] || { echo "llvm-readelf not found in NDK" >&2; exit 1; }
+          readelf="$(find "$ndk" -name 'llvm-readelf' | head -n 1)"
+          [[ -x "$readelf" ]] || readelf="$(command -v readelf || true)"
+          [[ -x "$readelf" ]] || { echo "no readelf available" >&2; exit 1; }
           for abi in arm64-v8a armeabi-v7a; do
             unzip -l "$apk" | grep -q "lib/$abi/libmetrolist_engine.so" || {
               echo "APK is missing libmetrolist_engine.so for $abi" >&2
