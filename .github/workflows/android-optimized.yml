@@ -214,6 +214,30 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
+      - name: Prepare MetroList Rust signing
+        id: rust_signing
+        env:
+          RUST_KEYSTORE_PATH: ${{ secrets.RUST_KEYSTORE_PATH }}
+          RUST_KEYSTORE_PASSWORD: ${{ secrets.RUST_KEYSTORE_PASSWORD }}
+          RUST_KEY_ALIAS: ${{ secrets.RUST_KEY_ALIAS }}
+          RUST_KEY_PASSWORD: ${{ secrets.RUST_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RUST_KEYSTORE_PATH:-}" || -z "${RUST_KEYSTORE_PASSWORD:-}" || -z "${RUST_KEY_ALIAS:-}" || -z "${RUST_KEY_PASSWORD:-}" ]]; then
+            echo "MetroList Rust signing secrets not configured; the experimental APK uses the debug key"
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          keystore_file="$RUNNER_TEMP/metrolist-rust.keystore"
+          umask 077
+          if [[ -f "$RUST_KEYSTORE_PATH" ]]; then
+            keystore_file="$RUST_KEYSTORE_PATH"
+          else
+            printf '%s' "$RUST_KEYSTORE_PATH" | base64 --decode > "$keystore_file"
+          fi
+          [[ -s "$keystore_file" ]] || { echo "MetroList Rust keystore is empty" >&2; exit 1; }
+          echo "keystore_path=$keystore_file" >> "$GITHUB_OUTPUT"
+
       - name: Build release artifacts
         env:
           # Do not pass signing to Gradle: the APK is compressed before signing,
@@ -224,11 +248,17 @@ jobs:
           LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
           LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
           LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
+          # Dedicated key for the experimental MetroList Rust build; empty means debug key.
+          RUST_KEYSTORE_PATH: ${{ steps.rust_signing.outputs.keystore_path }}
+          RUST_KEYSTORE_PASSWORD: ${{ secrets.RUST_KEYSTORE_PASSWORD }}
+          RUST_KEY_ALIAS: ${{ secrets.RUST_KEY_ALIAS }}
+          RUST_KEY_PASSWORD: ${{ secrets.RUST_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           ./gradlew \
             :androidApp:assembleRelease \
             :androidApp:bundleRelease \
+            :androidApp:assembleRust \
             --no-daemon --max-workers=4 --no-configuration-cache \
             -x :androidApp:lintVitalRelease \
             -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
@@ -318,6 +348,30 @@ jobs:
           printf 'apk_name=%s\n' "$apk_name" >> "$GITHUB_OUTPUT"
           printf 'signed=%s\n' "$SIGNING_AVAILABLE" >> "$GITHUB_OUTPUT"
 
+      - name: Stage MetroList Rust APK
+        run: |
+          set -euo pipefail
+          apk="$(find androidApp/build/outputs/apk/rust -maxdepth 1 -name '*.apk' -print -quit)"
+          [[ -n "$apk" && -f "$apk" ]] || { echo "Missing MetroList Rust APK" >&2; exit 1; }
+          cp "$apk" dist/metrolist-rust-universal.apk
+          stat -c 'metrolist-rust-universal.apk: %s bytes' dist/metrolist-rust-universal.apk
+
+      - name: Build arm64-only MetroList Rust APK
+        env:
+          RUST_KEYSTORE_PATH: ${{ steps.rust_signing.outputs.keystore_path }}
+          RUST_KEYSTORE_PASSWORD: ${{ secrets.RUST_KEYSTORE_PASSWORD }}
+          RUST_KEY_ALIAS: ${{ secrets.RUST_KEY_ALIAS }}
+          RUST_KEY_PASSWORD: ${{ secrets.RUST_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew :androidApp:assembleRust -PrustAbiFilter=arm64-v8a \
+            --no-daemon --max-workers=4 --no-configuration-cache \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+          apk="$(find androidApp/build/outputs/apk/rust -maxdepth 1 -name '*.apk' -print -quit)"
+          [[ -n "$apk" && -f "$apk" ]] || { echo "Missing arm64 MetroList Rust APK" >&2; exit 1; }
+          cp "$apk" dist/metrolist-rust-arm64.apk
+          stat -c 'metrolist-rust-arm64.apk: %s bytes' dist/metrolist-rust-arm64.apk
+
       - name: Write artifact checksums
         run: |
           set -euo pipefail
@@ -330,7 +384,7 @@ jobs:
           set -euo pipefail
           apk="dist/${{ steps.package.outputs.apk_name }}"
           ndk="$ANDROID_HOME/ndk/30.0.16248370"
-          readelf="$(find "$ndk" -name 'llvm-readelf' | head -n 1)"
+          readelf="$(find "$ndk" -name 'llvm-readelf' -print -quit)"
           [[ -x "$readelf" ]] || readelf="$(command -v readelf || true)"
           [[ -x "$readelf" ]] || { echo "no readelf available" >&2; exit 1; }
           for abi in arm64-v8a armeabi-v7a; do
@@ -351,6 +405,65 @@ jobs:
           if not values or any(v % 0x4000 for v in values):
               raise SystemExit(f"16 KB page alignment check failed: {values}")
           ' "$alignments"
+
+      - name: Verify MetroList Rust APKs
+        run: |
+          set -euo pipefail
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          aapt2="$build_tools/aapt2"
+          apksigner="$build_tools/apksigner"
+          ndk="$ANDROID_HOME/ndk/30.0.16248370"
+          readelf="$(find "$ndk" -name 'llvm-readelf' -print -quit)"
+          [[ -x "$readelf" ]] || readelf="$(command -v readelf || true)"
+          [[ -x "$readelf" ]] || { echo "no readelf available" >&2; exit 1; }
+
+          check_apk() {
+            local apk="$1" expected_package="$2" expected_label="$3" expected_abis="$4"
+            [[ -f "$apk" ]] || { echo "Missing $apk" >&2; exit 1; }
+            echo "=== $apk ($(stat -c '%s' "$apk") bytes)"
+            "$apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/apk-certs.txt"
+            head -n 4 "$RUNNER_TEMP/apk-certs.txt"
+            "$aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+            grep -q "^package: name='$expected_package'" "$RUNNER_TEMP/badging.txt" || {
+              echo "Unexpected package in $apk:" >&2
+              grep '^package:' "$RUNNER_TEMP/badging.txt" >&2
+              exit 1
+            }
+            grep -q "^application-label:'$expected_label'" "$RUNNER_TEMP/badging.txt" || {
+              echo "Unexpected application label in $apk" >&2
+              exit 1
+            }
+            unzip -l "$apk" > "$RUNNER_TEMP/apk-entries.txt"
+            for abi in $expected_abis; do
+              grep -q "lib/$abi/libmetrolist_engine.so" "$RUNNER_TEMP/apk-entries.txt" || {
+                echo "Missing Rust library for $abi in $apk" >&2
+                exit 1
+              }
+            done
+            local tmp so aligns align
+            tmp="$(mktemp -d)"
+            unzip -o "$apk" 'lib/*/libmetrolist_engine.so' -d "$tmp" > /dev/null
+            for so in $(find "$tmp" -name libmetrolist_engine.so | sort); do
+              aligns="$("$readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }' | sort -u | tr '\n' ' ')"
+              echo "$so: $(stat -c '%s' "$so") bytes, LOAD aligns: $aligns"
+              for align in $aligns; do
+                if (( align % 16384 != 0 )); then
+                  echo "16 KB page alignment failed for $so: $align" >&2
+                  exit 1
+                fi
+              done
+            done
+            rm -rf "$tmp"
+          }
+
+          check_apk "dist/metrolist-rust-universal.apk" "com.metrolist.music.rust" "MetroList Rust" "arm64-v8a armeabi-v7a"
+          check_apk "dist/metrolist-rust-arm64.apk" "com.metrolist.music.rust" "MetroList Rust" "arm64-v8a"
+
+          # The experimental package must stay distinct from the original app.
+          "$aapt2" dump badging "dist/${{ steps.package.outputs.apk_name }}" > "$RUNNER_TEMP/original-badging.txt"
+          grep -q "^package: name='com.metrolist.music'" "$RUNNER_TEMP/original-badging.txt"
+          ! grep -q "^package: name='com.metrolist.music.rust'" "$RUNNER_TEMP/original-badging.txt"
+          echo "Original and experimental applicationIds are distinct"
 
       - name: Analyze APK with apkanalyzer
         continue-on-error: true
@@ -429,5 +542,52 @@ jobs:
         with:
           name: metrolist-rust-android-${{ steps.meta.outputs.version }}-${{ github.run_number }}
           path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      # Separate artifacts so the installable APK can be downloaded alone instead of
+      # pulling the ~60 MB bundle (APK + AAB + mapping + symbols + reports).
+      - name: Upload MetroList Rust universal APK
+        if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: metrolist-rust-universal-apk
+          path: dist/metrolist-rust-universal.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload MetroList Rust arm64 APK
+        if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: metrolist-rust-arm64-apk
+          path: dist/metrolist-rust-arm64.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload MetroList Rust AAB
+        if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: metrolist-rust-aab
+          path: dist/metrolist-rust-release.aab
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload MetroList Rust native symbols
+        if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: metrolist-rust-native-debug-symbols
+          path: dist/metrolist-rust-native-debug-symbols.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload MetroList Rust checksums
+        if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: metrolist-rust-checksums
+          path: dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14

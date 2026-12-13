@@ -328,7 +328,7 @@ sentry {
     autoInstallation {
         enabled.set(false)
     }
-    ignoredBuildTypes.set(setOf("debug", "benchmark", "izzy"))
+    ignoredBuildTypes.set(setOf("debug", "benchmark", "izzy", "rust"))
     if (!includeCrashReporting) ignoredBuildTypes.add("release")
     tracingInstrumentation.enabled.set(false)
     org.set("metrolistgroup")
@@ -362,6 +362,12 @@ android {
         buildConfigField("Long", "DISCORD_APP_ID", "1447278780795064401L")
         buildConfigField("Boolean", "UPDATER_ENABLED", "true")
         buildConfigField("String", "BUNDLED_LANGUAGE_TAGS", "\"${bundledLanguageTags.joinToString(",")}\"")
+
+        // Used only by the dedicated arm64 build invocation; the default build keeps
+        // every supported ABI.
+        providers.gradleProperty("rustAbiFilter").orNull?.let { abi ->
+            ndk { abiFilters.add(abi) }
+        }
     }
 
     val keystorePath = System.getenv("KEYSTORE_PATH") ?: ""
@@ -386,6 +392,30 @@ android {
         releaseConfig.keyPassword = keyPasswordVal
     }
 
+    // Dedicated key for the experimental MetroList Rust build. It must differ from the
+    // original app's key so both can be installed and updated independently. Without
+    // these secrets the variant falls back to the debug key (installable, but a new CI
+    // debug key cannot update a previous install).
+    val rustKeystorePath = System.getenv("RUST_KEYSTORE_PATH") ?: ""
+    val rustStorePassword = System.getenv("RUST_KEYSTORE_PASSWORD") ?: ""
+    val rustKeyAliasName = System.getenv("RUST_KEY_ALIAS") ?: ""
+    val rustKeyPasswordVal = System.getenv("RUST_KEY_PASSWORD") ?: ""
+    val hasRustSigning =
+        rustKeystorePath.isNotBlank() &&
+            rustStorePassword.isNotBlank() &&
+            rustKeyAliasName.isNotBlank() &&
+            rustKeyPasswordVal.isNotBlank()
+    if (hasRustSigning) {
+        signingConfigs {
+            create("rust")
+        }
+        val rustConfig = signingConfigs["rust"]
+        rustConfig.storeFile = File(rustKeystorePath)
+        rustConfig.storePassword = rustStorePassword
+        rustConfig.keyAlias = rustKeyAliasName
+        rustConfig.keyPassword = rustKeyPasswordVal
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -404,6 +434,16 @@ android {
             applicationIdSuffix = ".benchmark"
             isDebuggable = false
             isProfileable = true
+            matchingFallbacks += "release"
+        }
+        // Experimental, independently installable MetroList Rust. Same features and
+        // version as release, but its own applicationId, label and (optionally) key so it
+        // can coexist with the original app and keep separate private data.
+        create("rust") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".rust"
+            manifestPlaceholders["appLabel"] = "MetroList Rust"
+            signingConfig = if (hasRustSigning) signingConfigs["rust"] else signingConfigs.getByName("debug")
             matchingFallbacks += "release"
         }
         // IzzyOnDroid ships updates itself and must not carry Sentry or Lyprio credentials.
@@ -443,6 +483,7 @@ android {
         getByName("benchmark").kotlin.directories += reporters
         // The debug source set holds the no-op Sentry reporters.
         getByName("izzy").kotlin.directories += "src/debug/kotlin"
+        getByName("rust").kotlin.directories += "src/debug/kotlin"
     }
 
     packaging {
@@ -530,7 +571,7 @@ androidComponents {
 val composeStringsResource =
     "assets/composeResources/com.metrolist.shared.generated.resources/values/strings.commonMain.cvr"
 
-listOf("debug", "release", "benchmark", "izzy").forEach { variant ->
+listOf("debug", "release", "benchmark", "izzy", "rust").forEach { variant ->
     val verification =
         tasks.register<VerifyComposeResourcesTask>("verify${variant.replaceFirstChar(Char::uppercaseChar)}ComposeResources") {
             apkDirectory.set(layout.buildDirectory.dir("outputs/apk/$variant"))
@@ -546,7 +587,14 @@ configurations["benchmarkImplementation"].extendsFrom(configurations["releaseImp
 
 configurations
     .matching {
-        it.name in setOf("debugRuntimeClasspath", "releaseRuntimeClasspath", "benchmarkRuntimeClasspath", "izzyRuntimeClasspath")
+        it.name in
+            setOf(
+                "debugRuntimeClasspath",
+                "releaseRuntimeClasspath",
+                "benchmarkRuntimeClasspath",
+                "izzyRuntimeClasspath",
+                "rustRuntimeClasspath",
+            )
     }.configureEach {
         exclude(group = "org.jetbrains.kotlin", module = "kotlin-reflect")
     }
