@@ -1,7 +1,6 @@
 package com.metrolist.shared.perf
 
 import androidx.room3.useWriterConnection
-import androidx.sqlite.execSQL
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.db.entities.ArtistEntity
 import com.metrolist.shared.db.entities.PlaylistEntity
@@ -95,7 +94,9 @@ class LocalSongsIncrementalRoomTest {
     }
 
     private suspend fun exec(sql: String) {
-        database.useWriterConnection { it.execSQL(sql) }
+        database.useWriterConnection { connection ->
+            connection.usePrepared(sql) { it.step() }
+        }
     }
 
     private suspend fun snapshot(): List<LocalSongRow> {
