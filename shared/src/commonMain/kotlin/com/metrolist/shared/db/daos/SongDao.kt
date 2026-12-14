@@ -78,6 +78,11 @@ data class SongSearchRow(
     val artistNames: String?,
 )
 
+data class SearchTextUpdate(
+    val id: String,
+    val searchText: String,
+)
+
 fun SongSearchRow.matchesNormalizedMetadata(normalizedQuery: String): Boolean =
     customArtist?.containsNormalized(normalizedQuery) == true ||
         albumName?.containsNormalized(normalizedQuery) == true ||
@@ -437,6 +442,55 @@ interface SongDao {
         """,
     )
     suspend fun librarySongSearchRows(): List<SongSearchRow>
+
+    @Query(
+        """
+        SELECT song.id, song.title, song.customTitle, song.customArtist, song.albumName,
+            (SELECT GROUP_CONCAT(a.name, char(31)) FROM song_artist_map sam JOIN artist a ON a.id = sam.artistId WHERE sam.songId = song.id) AS artistNames
+        FROM song
+        WHERE song.inLibrary IS NOT NULL AND song.searchText LIKE '%' || :normalizedQuery || '%'
+        ORDER BY COALESCE(song.customTitle, song.title), song.id
+        """,
+    )
+    suspend fun librarySongSearchRowsPersistent(normalizedQuery: String): List<SongSearchRow>
+
+    @Query(
+        """
+        SELECT song.id, song.title, song.customTitle, song.customArtist, song.albumName,
+            (SELECT GROUP_CONCAT(a.name, char(31)) FROM song_artist_map sam JOIN artist a ON a.id = sam.artistId WHERE sam.songId = song.id) AS artistNames
+        FROM song
+        WHERE song.searchTextDirty = 1
+        ORDER BY song.id
+        LIMIT :limit
+        """,
+    )
+    suspend fun dirtySearchTextSources(limit: Int): List<SongSearchRow>
+
+    @Query("UPDATE song SET searchText = :searchText, searchTextDirty = 0 WHERE id = :id")
+    suspend fun updateSearchText(
+        id: String,
+        searchText: String,
+    )
+
+    @Transaction
+    suspend fun applySearchText(updates: List<SearchTextUpdate>) {
+        updates.forEach { updateSearchText(it.id, it.searchText) }
+    }
+
+    @Query("UPDATE song SET searchTextDirty = 1")
+    suspend fun markAllSearchTextDirty()
+
+    @Query("UPDATE search_index_state SET normalizerVersion = :version WHERE id = 1")
+    suspend fun setSearchNormalizerVersion(version: Int)
+
+    @Query("SELECT normalizerVersion FROM search_index_state WHERE id = 1")
+    suspend fun searchNormalizerVersion(): Int?
+
+    @Query("UPDATE search_index_state SET ready = 1 WHERE id = 1 AND (SELECT COUNT(*) FROM song WHERE searchTextDirty = 1) = 0")
+    suspend fun markSearchIndexReadyIfClean()
+
+    @Query("SELECT ready FROM search_index_state WHERE id = 1")
+    suspend fun isSearchIndexReady(): Boolean
 
     @Transaction
     @Query(

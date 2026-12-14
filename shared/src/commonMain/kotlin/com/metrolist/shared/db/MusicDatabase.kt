@@ -37,13 +37,30 @@ import com.metrolist.shared.db.entities.SearchHistory
 import com.metrolist.shared.db.entities.SetVideoIdEntity
 import com.metrolist.shared.db.entities.SongAlbumMap
 import com.metrolist.shared.db.entities.SongArtistMap
+import com.metrolist.shared.db.entities.SearchIndexStateEntity
 import com.metrolist.shared.db.entities.SongEntity
 import com.metrolist.shared.db.entities.SortedSongAlbumMap
 import com.metrolist.shared.db.entities.SortedSongArtistMap
 import com.metrolist.shared.db.entities.SpeedDialItem
 import com.metrolist.shared.scrobble.PendingScrobble
 
-const val DATABASE_VERSION = 70
+const val DATABASE_VERSION = 71
+
+internal val MIGRATION_70_71_SQL =
+    listOf(
+        "ALTER TABLE song ADD COLUMN searchText TEXT",
+        "ALTER TABLE song ADD COLUMN searchTextDirty INTEGER NOT NULL DEFAULT 1",
+        "CREATE TABLE IF NOT EXISTS search_index_state (id INTEGER NOT NULL PRIMARY KEY, normalizerVersion INTEGER NOT NULL, ready INTEGER NOT NULL DEFAULT 0)",
+        "INSERT OR REPLACE INTO search_index_state(id, normalizerVersion, ready) VALUES (1, 1, 0)",
+        "CREATE INDEX IF NOT EXISTS index_song_searchText ON song(searchText)",
+        "CREATE INDEX IF NOT EXISTS index_song_searchTextDirty ON song(searchTextDirty)",
+        "CREATE TRIGGER IF NOT EXISTS song_search_dirty_after_insert AFTER INSERT ON song BEGIN UPDATE song SET searchTextDirty = 1 WHERE id = NEW.id; UPDATE search_index_state SET ready = 0 WHERE id = 1; END",
+        "CREATE TRIGGER IF NOT EXISTS song_search_dirty_after_update AFTER UPDATE OF title, customTitle, customArtist, albumName ON song WHEN NEW.searchTextDirty = 0 BEGIN UPDATE song SET searchTextDirty = 1 WHERE id = NEW.id; UPDATE search_index_state SET ready = 0 WHERE id = 1; END",
+        "CREATE TRIGGER IF NOT EXISTS song_artist_search_dirty_after_insert AFTER INSERT ON song_artist_map BEGIN UPDATE song SET searchTextDirty = 1 WHERE id = NEW.songId; UPDATE search_index_state SET ready = 0 WHERE id = 1; END",
+        "CREATE TRIGGER IF NOT EXISTS song_artist_search_dirty_after_delete AFTER DELETE ON song_artist_map BEGIN UPDATE song SET searchTextDirty = 1 WHERE id = OLD.songId; UPDATE search_index_state SET ready = 0 WHERE id = 1; END",
+        "CREATE TRIGGER IF NOT EXISTS song_artist_search_dirty_after_update AFTER UPDATE ON song_artist_map BEGIN UPDATE song SET searchTextDirty = 1 WHERE id = OLD.songId; UPDATE song SET searchTextDirty = 1 WHERE id = NEW.songId; UPDATE search_index_state SET ready = 0 WHERE id = 1; END",
+        "CREATE TRIGGER IF NOT EXISTS artist_search_dirty_after_rename AFTER UPDATE OF name ON artist WHEN NEW.name != OLD.name BEGIN UPDATE song SET searchTextDirty = 1 WHERE id IN (SELECT songId FROM song_artist_map WHERE artistId = NEW.id); UPDATE search_index_state SET ready = 0 WHERE id = 1; END",
+    )
 
 internal val MIGRATION_69_70_SQL =
     listOf("ALTER TABLE event ADD COLUMN utcOffsetMinutes INTEGER")
@@ -251,6 +268,7 @@ internal val MIGRATION_53_54_SQL =
 @Database(
     entities = [
         SongEntity::class,
+        SearchIndexStateEntity::class,
         ArtistEntity::class,
         AlbumEntity::class,
         PlaylistEntity::class,
