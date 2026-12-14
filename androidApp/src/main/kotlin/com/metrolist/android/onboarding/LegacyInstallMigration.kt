@@ -216,6 +216,7 @@ class LegacyInstallMigration(
         private const val MARKER_INSTALLED = "installed"
         private val KMP_IDENTITY_HASHES =
             setOf(
+                "cf34bc352e0927bc1d2c1f9e6b82ba3d",
                 "ab917eed5930e2e178a42ef5b3d591f2",
                 "1bb9fdc7307b0d971f558159b1b4babd",
                 "13e578bb5e23ac684507aa55c5dffbb8",
