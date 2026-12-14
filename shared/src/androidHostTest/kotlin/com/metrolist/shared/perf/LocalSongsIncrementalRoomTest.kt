@@ -95,8 +95,14 @@ class LocalSongsIncrementalRoomTest {
     }
 
     private suspend fun exec(sql: String) {
-        database.useWriterConnection { connection ->
-            connection.usePrepared(sql) { it.step() }
+        try {
+            database.useWriterConnection { connection ->
+                connection.usePrepared(sql) { it.step() }
+            }
+        } catch (cancelled: kotlin.coroutines.cancellation.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            throw IllegalStateException("exec failed: $sql", error)
         }
     }
 
