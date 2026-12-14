@@ -91,6 +91,7 @@ class LocalSongsIncrementalRoomTest {
         dao.upsertSongArtists((0 until count).map { SongArtistMap("s$it", if (it % 2 == 0) "a1" else "a2", 0) })
         exec("INSERT INTO playlist(id, name, bookmarkedAt, isEditable, isLocal) VALUES ('${PlaylistEntity.LIKED_PLAYLIST_ID}', 'Liked', 1, 1, 0)")
         exec("INSERT INTO playlist(id, name, bookmarkedAt, isEditable, isLocal) VALUES ('${PlaylistEntity.DOWNLOADED_PLAYLIST_ID}', 'Downloads', 1, 1, 0)")
+        exec("INSERT INTO playlist(id, name, bookmarkedAt, isEditable, isLocal) VALUES ('user-playlist', 'User', 1, 1, 0)")
     }
 
     private suspend fun exec(sql: String) {
@@ -153,7 +154,7 @@ class LocalSongsIncrementalRoomTest {
             // 3 unlike
             unlike("s1"); updateAndCompare()
             // 4 shared playlist + likes, 5 unlike keeps the playlist copy
-            exec("INSERT INTO playlist_song_map(playlistId, songId, position) VALUES ('${PlaylistEntity.DOWNLOADED_PLAYLIST_ID}', 's4', 0)")
+            exec("INSERT INTO playlist_song_map(playlistId, songId, position) VALUES ('user-playlist', 's4', 0)")
             generation++
             like("s4"); updateAndCompare()
             unlike("s4"); val kept = updateAndCompare()
