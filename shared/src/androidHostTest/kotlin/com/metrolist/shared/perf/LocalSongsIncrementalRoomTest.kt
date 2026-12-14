@@ -124,7 +124,9 @@ class LocalSongsIncrementalRoomTest {
     }
 
     private suspend fun like(id: String) {
-        exec("INSERT INTO playlist_song_map(playlistId, songId, position) VALUES ('${PlaylistEntity.LIKED_PLAYLIST_ID}', '$id', ${likedIds.size})")
+        if (database.dao().getSongById(id) != null) {
+            exec("INSERT INTO playlist_song_map(playlistId, songId, position) VALUES ('${PlaylistEntity.LIKED_PLAYLIST_ID}', '$id', ${likedIds.size})")
+        }
         likedIds += id
         likesGeneration++
     }
