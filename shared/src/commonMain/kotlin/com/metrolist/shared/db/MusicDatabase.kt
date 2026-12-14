@@ -48,7 +48,7 @@ const val DATABASE_VERSION = 71
 
 internal val MIGRATION_70_71_SQL =
     listOf(
-        "ALTER TABLE song ADD COLUMN searchText TEXT",
+        "ALTER TABLE song ADD COLUMN searchText TEXT DEFAULT NULL",
         "ALTER TABLE song ADD COLUMN searchTextDirty INTEGER NOT NULL DEFAULT 1",
         "CREATE TABLE IF NOT EXISTS search_index_state (id INTEGER NOT NULL PRIMARY KEY, normalizerVersion INTEGER NOT NULL, ready INTEGER NOT NULL DEFAULT 0)",
         "INSERT OR REPLACE INTO search_index_state(id, normalizerVersion, ready) VALUES (1, 1, 0)",

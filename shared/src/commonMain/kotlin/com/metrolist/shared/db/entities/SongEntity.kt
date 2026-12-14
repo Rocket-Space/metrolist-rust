@@ -69,10 +69,8 @@ data class SongEntity(
     val explicitness: Boolean? = null,
     @ColumnInfo(defaultValue = "0")
     val isUnavailable: Boolean = false,
-    // Normalized, separator-joined searchable text. Nullable until the indexer fills it.
     @ColumnInfo(defaultValue = "NULL")
     val searchText: String? = null,
-    // Set by SQL triggers on every write that can change searchText.
     @ColumnInfo(defaultValue = "1")
     val searchTextDirty: Boolean = true,
 )
