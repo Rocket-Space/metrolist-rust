@@ -100,6 +100,33 @@ jobs:
             --no-daemon --max-workers=4 \
             -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
 
+      - name: Collect exported Room schema
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          mkdir -p room-schema-diagnostics
+          found="$(find . -path '*/schemas/*' -name '71.json' -not -path './.gradle/*' | head -n 5)"
+          if [[ -z "$found" ]]; then
+            echo "No 71.json found; schema directories:" >&2
+            find . -type d -name 'com.metrolist.shared.db.MusicDatabase' >&2 || true
+            exit 1
+          fi
+          index=0
+          for file in $found; do
+            index=$((index + 1))
+            cp "$file" "room-schema-diagnostics/71-$index.json"
+          done
+          ls -l room-schema-diagnostics
+
+      - name: Upload Room schema diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: room-schema-diagnostics
+          path: room-schema-diagnostics/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload lint report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
