@@ -92,6 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew \
+            --init-script .github/ci/test-logging.init.gradle.kts \
             :androidApp:lintDebug \
             :androidApp:testDebugUnitTest \
             :shared:testAndroidHostTest \
