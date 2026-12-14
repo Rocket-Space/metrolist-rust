@@ -285,7 +285,6 @@ jobs:
           set -euo pipefail
           ./gradlew \
             :androidApp:assembleRelease \
-            :androidApp:bundleRelease \
             :androidApp:assembleRust \
             --no-daemon --max-workers=4 --no-configuration-cache \
             -x :androidApp:lintVitalRelease \
@@ -316,11 +315,6 @@ jobs:
           mv dist/Metrolist.apk "dist/$apk_name"
           apk="dist/$apk_name"
 
-          aab_source="$(find androidApp/build/outputs/bundle/release -maxdepth 1 -name '*.aab' -print -quit)"
-          [[ -n "$aab_source" && -f "$aab_source" ]] || { echo "Missing release AAB" >&2; exit 1; }
-          aab="dist/metrolist-rust-release.aab"
-          cp "$aab_source" "$aab"
-
           cp androidApp/build/outputs/mapping/release/mapping.txt dist/metrolist-rust-mapping.txt
           if [[ -f androidApp/build/outputs/mapping/release/resources.txt ]]; then
             cp androidApp/build/outputs/mapping/release/resources.txt dist/metrolist-rust-resources.txt
@@ -349,15 +343,8 @@ jobs:
             "$build_tools/apksigner" verify --verbose --print-certs "$apk" > dist/apk-signature.txt
             # Let jarsigner pick the signature algorithm from the key type
             # (RSA/EC) so a non-RSA upload key still works.
-            jarsigner \
-              -keystore "$KEYSTORE_PATH" \
-              -storepass:env KEYSTORE_PASSWORD \
-              -keypass:env KEY_PASSWORD \
-              "$aab" "$KEY_ALIAS"
-            jarsigner -verify "$aab" > dist/aab-signature.txt 2>&1
           else
             printf 'APK sin firmar: no hay secretos de firma configurados.\n' > dist/apk-signature.txt
-            printf 'AAB sin firmar: no hay secretos de firma configurados.\n' > dist/aab-signature.txt
           fi
 
           "$build_tools/zipalign" -c 4 "$apk"
@@ -388,7 +375,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum *.apk *.aab > SHA256SUMS.txt
+          sha256sum *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Verify Rust native libraries
@@ -487,92 +474,12 @@ jobs:
           "$apkanalyzer" apk download-size "$apk" > dist/apkanalyzer-download-size.txt
           "$apkanalyzer" apk summary "$apk" > dist/apkanalyzer-summary.txt
 
-      - name: Estimate AAB download size with bundletool
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          # Optional measurement only. The generated APK set is signed with a
-          # throwaway debug key by bundletool and is never uploaded.
-          curl -fsSL -o "$RUNNER_TEMP/bundletool.jar" \
-            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
-          printf '%s  %s\n' \
-            'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29' \
-            "$RUNNER_TEMP/bundletool.jar" | sha256sum -c -
-          java -jar "$RUNNER_TEMP/bundletool.jar" build-apks \
-            --bundle=dist/metrolist-rust-release.aab \
-            --output="$RUNNER_TEMP/app.apks" \
-            --overwrite
-          java -jar "$RUNNER_TEMP/bundletool.jar" get-size total \
-            --apks="$RUNNER_TEMP/app.apks" \
-            --dimensions=ALL > dist/bundletool-size.txt
-
-      - name: Write size report and checksums
-        id: report
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
-          SIGNED: ${{ steps.package.outputs.signed }}
-          APK_NAME: ${{ steps.package.outputs.apk_name }}
-        run: |
-          set -euo pipefail
-          export BUILD_JDK="$(java -version 2>&1 | head -n 1)"
-          export BUILD_GRADLE="$(sed -n 's/.*gradle-\([0-9][0-9.]*\)-bin.zip.*/\1/p' gradle/wrapper/gradle-wrapper.properties | head -n 1)"
-          export BUILD_AGP="$(sed -n 's/^androidGradlePlugin = "\(.*\)"/\1/p' gradle/libs.versions.toml | head -n 1)"
-          export BUILD_KOTLIN="$(sed -n 's/^kotlin = "\(.*\)"/\1/p' gradle/libs.versions.toml | head -n 1)"
-          export BUILD_NDK="$(sed -n 's/^androidNdk = "\(.*\)"/\1/p' gradle/libs.versions.toml | head -n 1)"
-          export BUILD_CMAKE="$(sed -n 's/^val opusCmakeVersion = "\(.*\)"/\1/p' opusDecoder/build.gradle.kts | head -n 1)"
-          export BUILD_ABIS="arm64-v8a,armeabi-v7a"
-
-          report_args=()
-          if [[ -f dist/metrolist-rust-resources.txt ]]; then
-            report_args+=(--resources-report dist/metrolist-rust-resources.txt)
-          fi
-
-          python3 scripts/android_release_report.py \
-            --dist dist \
-            --version "$VERSION" \
-            --version-code "$VERSION_CODE" \
-            --signed "$SIGNED" \
-            --apk "$APK_NAME" \
-            --aab metrolist-rust-release.aab \
-            --mapping dist/metrolist-rust-mapping.txt \
-            --expected-package com.metrolist.music \
-            --expected-version "$VERSION" \
-            --expected-version-code "$VERSION_CODE" \
-            --expected-min-sdk 24 \
-            --expected-target-sdk 37 \
-            "${report_args[@]}"
-
-      - name: Publish size report
-        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
-        run: cat dist/SIZE-REPORT.md >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload optimized Android artifacts
-        if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: metrolist-rust-android-${{ steps.meta.outputs.version }}-${{ github.run_number }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 14
-
-      # Separate artifacts so the installable APK can be downloaded alone instead of
-      # pulling the ~60 MB bundle (APK + AAB + mapping + symbols + reports).
       - name: Upload MetroList Rust universal APK
         if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: metrolist-rust-universal-apk
           path: dist/metrolist-rust-universal.apk
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload MetroList Rust AAB
-        if: ${{ !cancelled() && steps.report.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.upload_artifacts) }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: metrolist-rust-aab
-          path: dist/metrolist-rust-release.aab
           if-no-files-found: error
           retention-days: 14
 
