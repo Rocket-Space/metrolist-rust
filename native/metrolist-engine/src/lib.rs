@@ -48,13 +48,7 @@ pub fn fingerprint_pcm16_le(pcm: &[u8], input_rate: u32) -> Result<String, Engin
     if input_rate == 0 {
         return Err(EngineError::InvalidSampleRate);
     }
-    let resampled = resample_pcm16_le(pcm, input_rate, fingerprint::SAMPLE_RATE);
-    let samples: Vec<i16> = resampled
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| i16::from_le_bytes(*chunk))
-        .collect();
+    let samples = resample::resample_pcm16_le_to_samples(pcm, input_rate, fingerprint::SAMPLE_RATE);
     if samples.is_empty() {
         return Err(EngineError::EmptyInput);
     }
