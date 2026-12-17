@@ -3,26 +3,40 @@
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn encode_base64(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let triple = (chunk[0] as u32) << 16 | (chunk[1] as u32) << 8 | chunk[2] as u32;
+        out.extend_from_slice(&[
+            ALPHABET[((triple >> 18) & 0x3f) as usize],
+            ALPHABET[((triple >> 12) & 0x3f) as usize],
+            ALPHABET[((triple >> 6) & 0x3f) as usize],
+            ALPHABET[(triple & 0x3f) as usize],
+        ]);
     }
-    out
+    match *remainder {
+        [b0] => {
+            let triple = (b0 as u32) << 16;
+            out.extend_from_slice(&[
+                ALPHABET[((triple >> 18) & 0x3f) as usize],
+                ALPHABET[((triple >> 12) & 0x3f) as usize],
+                b'=',
+                b'=',
+            ]);
+        }
+        [b0, b1] => {
+            let triple = (b0 as u32) << 16 | (b1 as u32) << 8;
+            out.extend_from_slice(&[
+                ALPHABET[((triple >> 18) & 0x3f) as usize],
+                ALPHABET[((triple >> 12) & 0x3f) as usize],
+                ALPHABET[((triple >> 6) & 0x3f) as usize],
+                b'=',
+            ]);
+        }
+        _ => {}
+    }
+    // The alphabet and the padding are ASCII, so this never fails.
+    String::from_utf8(out).expect("base64 output is ASCII")
 }
 
 #[cfg(test)]

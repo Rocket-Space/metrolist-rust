@@ -11,13 +11,18 @@
 use crate::base64::encode_base64;
 use crate::crc32::crc32;
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 const FFT_SIZE: usize = 2048;
 const FFT_OUTPUT_SIZE: usize = FFT_SIZE / 2 + 1;
 const MAX_PEAKS: usize = 255;
 const MAX_TIME_SECONDS: f64 = 12.0;
-const RING_BUF_SIZE: usize = 256;
+/// Ring of spread spectra. Recognition looks at most 91 passes back (offset 165 of the
+/// reference's 256-row ring), so 128 rows hold exactly the same data.
+const RING_BUF_SIZE: usize = 128;
+/// Ring of raw spectra. Only the newest row and the row 46 passes back are read.
+const FFT_RING_SIZE: usize = 64;
 const HOP: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,10 +32,71 @@ struct FrequencyPeak {
     corrected_peak_frequency_bin: i32,
 }
 
+/// Constants shared by every fingerprint in the process, built once.
+///
+/// The twiddles are produced with the same multiplicative recurrence the reference uses
+/// per butterfly group, so every value is bit-identical to what the Kotlin FFT computes.
+struct Tables {
+    hanning: [f64; FFT_SIZE],
+    swaps: Vec<(u16, u16)>,
+    /// Twiddles for the stage with half-length `h` live at `h - 1 .. 2 * h - 1`.
+    twiddle_re: [f64; FFT_SIZE - 1],
+    twiddle_im: [f64; FFT_SIZE - 1],
+}
+
+fn tables() -> &'static Tables {
+    static TABLES: OnceLock<Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let hanning = std::array::from_fn(|index| {
+            0.5 * (1.0 - (2.0 * PI * (index + 1) as f64 / 2049.0).cos())
+        });
+
+        let mut swaps = Vec::new();
+        let mut j = 0usize;
+        for i in 1..FFT_SIZE {
+            let mut bit = FFT_SIZE >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            if i < j {
+                swaps.push((i as u16, j as u16));
+            }
+        }
+
+        let mut twiddle_re = [0.0f64; FFT_SIZE - 1];
+        let mut twiddle_im = [0.0f64; FFT_SIZE - 1];
+        let mut half = 1usize;
+        while half < FFT_SIZE {
+            let angle = -PI / half as f64;
+            let base_re = angle.cos();
+            let base_im = angle.sin();
+            let mut w_re = 1.0f64;
+            let mut w_im = 0.0f64;
+            for k in 0..half {
+                twiddle_re[half - 1 + k] = w_re;
+                twiddle_im[half - 1 + k] = w_im;
+                let new_w_re = w_re * base_re - w_im * base_im;
+                w_im = w_re * base_im + w_im * base_re;
+                w_re = new_w_re;
+            }
+            half <<= 1;
+        }
+
+        Tables {
+            hanning,
+            swaps,
+            twiddle_re,
+            twiddle_im,
+        }
+    })
+}
+
 /// Stateful fingerprint generator. One instance processes one PCM buffer.
 pub struct Fingerprinter {
-    hanning: [f64; FFT_SIZE],
-    samples_ring: [i32; FFT_SIZE],
+    tables: &'static Tables,
+    samples_ring: [i16; FFT_SIZE],
     samples_pos: usize,
     fft_real: [f64; FFT_SIZE],
     fft_imaginary: [f64; FFT_SIZE],
@@ -52,16 +118,13 @@ impl Default for Fingerprinter {
 
 impl Fingerprinter {
     pub fn new() -> Self {
-        let hanning = std::array::from_fn(|index| {
-            0.5 * (1.0 - (2.0 * PI * (index + 1) as f64 / 2049.0).cos())
-        });
         Self {
-            hanning,
+            tables: tables(),
             samples_ring: [0; FFT_SIZE],
             samples_pos: 0,
             fft_real: [0.0; FFT_SIZE],
             fft_imaginary: [0.0; FFT_SIZE],
-            fft_outputs: vec![[0.0; FFT_OUTPUT_SIZE]; RING_BUF_SIZE],
+            fft_outputs: vec![[0.0; FFT_OUTPUT_SIZE]; FFT_RING_SIZE],
             fft_pos: 0,
             spread_ffts: vec![[0.0; FFT_OUTPUT_SIZE]; RING_BUF_SIZE],
             spread_pos: 0,
@@ -74,107 +137,118 @@ impl Fingerprinter {
 
     /// Consumes 16 kHz mono PCM16 samples and returns the encoded signature.
     pub fn process(&mut self, pcm: &[i16]) -> String {
-        let mut offset = 0usize;
-        while offset + HOP <= pcm.len() {
+        for block in pcm.as_chunks::<HOP>().0 {
             if self.num_samples as f64 / SAMPLE_RATE as f64 >= MAX_TIME_SECONDS
                 && self.total_peaks >= MAX_PEAKS
             {
                 break;
             }
             self.num_samples += HOP;
-            for &sample in &pcm[offset..offset + HOP] {
-                self.samples_ring[self.samples_pos] = sample as i32;
-                self.samples_pos = (self.samples_pos + 1) % FFT_SIZE;
-            }
+            // `samples_pos` is always a multiple of HOP, so the block never wraps.
+            self.samples_ring[self.samples_pos..self.samples_pos + HOP].copy_from_slice(block);
+            self.samples_pos = (self.samples_pos + HOP) & (FFT_SIZE - 1);
             self.do_fft();
             self.do_peak_spreading_and_recognition();
-            offset += HOP;
         }
         self.encode_signature()
     }
 
     fn do_fft(&mut self) {
-        for index in 0..FFT_SIZE {
-            self.fft_real[index] = self.samples_ring[(self.samples_pos + index) % FFT_SIZE] as f64
-                * self.hanning[index];
+        let (older, newer) = self.samples_ring.split_at(self.samples_pos);
+        for ((dst, &sample), &window) in self
+            .fft_real
+            .iter_mut()
+            .zip(newer.iter().chain(older.iter()))
+            .zip(self.tables.hanning.iter())
+        {
+            *dst = sample as f64 * window;
         }
         self.fft_imaginary.fill(0.0);
-        let fft_pos = self.fft_pos;
         compute_rfft(
+            self.tables,
             &mut self.fft_real,
             &mut self.fft_imaginary,
-            &mut self.fft_outputs[fft_pos],
+            &mut self.fft_outputs[self.fft_pos],
         );
-        self.fft_pos = (self.fft_pos + 1) % RING_BUF_SIZE;
+        self.fft_pos = (self.fft_pos + 1) & (FFT_RING_SIZE - 1);
     }
 
     fn do_peak_spreading_and_recognition(&mut self) {
-        let last_fft_idx = (self.fft_pos + RING_BUF_SIZE - 1) % RING_BUF_SIZE;
+        const MASK: usize = RING_BUF_SIZE - 1;
+        let last_fft_idx = (self.fft_pos + FFT_RING_SIZE - 1) & (FFT_RING_SIZE - 1);
         let spread_pos = self.spread_pos;
 
-        // Copy the newest FFT into the spread ring, then spread energy forwards.
-        let mut spread =
-            std::mem::replace(&mut self.spread_ffts[spread_pos], [0.0; FFT_OUTPUT_SIZE]);
-        spread.copy_from_slice(&self.fft_outputs[last_fft_idx]);
-        for pos in 0..FFT_OUTPUT_SIZE - 2 {
-            spread[pos] = spread[pos].max(spread[pos + 1]).max(spread[pos + 2]);
-        }
-        // Forward maximum over time across offsets -1, -3 and -6.
-        for pos in 0..FFT_OUTPUT_SIZE {
-            let mut max_value = spread[pos];
-            for offset in [-1i64, -3, -6] {
-                let idx = ((spread_pos as i64 + offset).rem_euclid(RING_BUF_SIZE as i64)) as usize;
-                let other = &mut self.spread_ffts[idx];
-                if other[pos] > max_value {
-                    max_value = other[pos];
+        // Copy the newest FFT into the spread ring, then spread energy forwards in
+        // frequency and backwards in time over offsets -1, -3 and -6.
+        {
+            let rows = [
+                spread_pos,
+                (spread_pos + MASK) & MASK,
+                (spread_pos + MASK - 2) & MASK,
+                (spread_pos + MASK - 5) & MASK,
+            ];
+            let [spread, row1, row3, row6] = self
+                .spread_ffts
+                .get_disjoint_mut(rows)
+                .expect("spread rows are distinct");
+            spread.copy_from_slice(&self.fft_outputs[last_fft_idx]);
+            for pos in 0..FFT_OUTPUT_SIZE - 2 {
+                let (a, b, c) = (spread[pos], spread[pos + 1], spread[pos + 2]);
+                let ab = if b > a { b } else { a };
+                spread[pos] = if c > ab { c } else { ab };
+            }
+            for pos in 0..FFT_OUTPUT_SIZE {
+                let mut max_value = spread[pos];
+                for other in [&mut *row1, &mut *row3, &mut *row6] {
+                    if other[pos] > max_value {
+                        max_value = other[pos];
+                    }
+                    other[pos] = max_value;
                 }
-                other[pos] = max_value;
             }
         }
-        self.spread_ffts[spread_pos] = spread;
-        self.spread_pos = (self.spread_pos + 1) % RING_BUF_SIZE;
+        self.spread_pos = (self.spread_pos + 1) & MASK;
         self.spread_num_written += 1;
         if self.spread_num_written < 47 {
             return;
         }
 
-        let fft_minus_46 = (self.fft_pos + RING_BUF_SIZE * 2 - 46) % RING_BUF_SIZE;
-        let spread_minus_49 = (self.spread_pos + RING_BUF_SIZE * 2 - 49) % RING_BUF_SIZE;
-        let other_offsets = [
-            -53i64, -45, 165, 172, 179, 186, 193, 200, 214, 221, 228, 235, 242, 249,
-        ];
+        let fft_row = &self.fft_outputs[(self.fft_pos + FFT_RING_SIZE - 46) & (FFT_RING_SIZE - 1)];
+        let spread_row = &self.spread_ffts[(self.spread_pos + MASK + 1 - 49) & MASK];
+        // The reference ring has 256 rows and reads offsets -53, -45, 165, ... 249 from the
+        // advanced position; 165..249 are lookbacks of 91..7 rows, written ring-size free here.
+        let other_rows: [&[f64; FFT_OUTPUT_SIZE]; 14] = [
+            -53i32, -45, -91, -84, -77, -70, -63, -56, -42, -35, -28, -21, -14, -7,
+        ]
+        .map(|offset| {
+            &self.spread_ffts
+                [(self.spread_pos as i32 + offset).rem_euclid(RING_BUF_SIZE as i32) as usize]
+        });
+
         for bin_pos in 10..FFT_OUTPUT_SIZE - 8 {
-            let fft_value = self.fft_outputs[fft_minus_46][bin_pos];
-            if fft_value < 1.0 / 64.0 || fft_value < self.spread_ffts[spread_minus_49][bin_pos] {
+            let fft_value = fft_row[bin_pos];
+            if fft_value < 1.0 / 64.0 || fft_value < spread_row[bin_pos] {
                 continue;
             }
             let mut max_neighbor = 0.0f64;
             for neighbor_offset in [-10i64, -7, -4, -3, 1, 2, 5, 8] {
                 let idx = (bin_pos as i64 + neighbor_offset) as usize;
-                max_neighbor = max_neighbor.max(self.spread_ffts[spread_minus_49][idx]);
+                max_neighbor = max_neighbor.max(spread_row[idx]);
             }
             if fft_value <= max_neighbor {
                 continue;
             }
-            for other_offset in other_offsets {
-                let idx = ((self.spread_pos as i64 + other_offset).rem_euclid(RING_BUF_SIZE as i64))
-                    as usize;
-                max_neighbor = max_neighbor.max(self.spread_ffts[idx][bin_pos - 1]);
+            for row in other_rows {
+                max_neighbor = max_neighbor.max(row[bin_pos - 1]);
             }
             if fft_value <= max_neighbor {
                 continue;
             }
             let peak_magnitude = (1.0f64 / 64.0).max(fft_value).ln() * 1477.3 + 6144.0;
-            let peak_magnitude_before = (1.0f64 / 64.0)
-                .max(self.fft_outputs[fft_minus_46][bin_pos - 1])
-                .ln()
-                * 1477.3
-                + 6144.0;
-            let peak_magnitude_after = (1.0f64 / 64.0)
-                .max(self.fft_outputs[fft_minus_46][bin_pos + 1])
-                .ln()
-                * 1477.3
-                + 6144.0;
+            let peak_magnitude_before =
+                (1.0f64 / 64.0).max(fft_row[bin_pos - 1]).ln() * 1477.3 + 6144.0;
+            let peak_magnitude_after =
+                (1.0f64 / 64.0).max(fft_row[bin_pos + 1]).ln() * 1477.3 + 6144.0;
             let corrected_bin = bin_pos as f64 * 64.0
                 + (peak_magnitude_after - peak_magnitude_before) * 32.0
                     / (peak_magnitude * 2.0 - peak_magnitude_before - peak_magnitude_after);
@@ -276,51 +350,37 @@ fn write_le16(out: &mut Vec<u8>, value: u16) {
 }
 
 /// Iterative radix-2 real FFT, ported from the Kotlin reference.
+///
+/// Same operations in the same order as the reference (so the doubles match bit for bit);
+/// the bit-reversal permutation and the twiddles come from precomputed tables.
 fn compute_rfft(
+    tables: &Tables,
     re: &mut [f64; FFT_SIZE],
     im: &mut [f64; FFT_SIZE],
     output: &mut [f64; FFT_OUTPUT_SIZE],
 ) {
-    let n = FFT_SIZE;
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
+    for &(i, j) in &tables.swaps {
+        re.swap(i as usize, j as usize);
+        im.swap(i as usize, j as usize);
     }
     let mut len = 2usize;
-    while len <= n {
+    while len <= FFT_SIZE {
         let half = len >> 1;
-        let angle = -PI / half as f64;
-        let base_re = angle.cos();
-        let base_im = angle.sin();
-        let mut i = 0usize;
-        while i < n {
-            let mut w_re = 1.0f64;
-            let mut w_im = 0.0f64;
+        let w_re = &tables.twiddle_re[half - 1..2 * half - 1];
+        let w_im = &tables.twiddle_im[half - 1..2 * half - 1];
+        for (re_block, im_block) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (even_re, odd_re) = re_block.split_at_mut(half);
+            let (even_im, odd_im) = im_block.split_at_mut(half);
             for k in 0..half {
-                let u = i + k;
-                let v = u + half;
-                let odd_re = re[v] * w_re - im[v] * w_im;
-                let odd_im = re[v] * w_im + im[v] * w_re;
-                let even_re = re[u];
-                let even_im = im[u];
-                re[u] = even_re + odd_re;
-                im[u] = even_im + odd_im;
-                re[v] = even_re - odd_re;
-                im[v] = even_im - odd_im;
-                let new_w_re = w_re * base_re - w_im * base_im;
-                w_im = w_re * base_im + w_im * base_re;
-                w_re = new_w_re;
+                let o_re = odd_re[k] * w_re[k] - odd_im[k] * w_im[k];
+                let o_im = odd_re[k] * w_im[k] + odd_im[k] * w_re[k];
+                let e_re = even_re[k];
+                let e_im = even_im[k];
+                even_re[k] = e_re + o_re;
+                even_im[k] = e_im + o_im;
+                odd_re[k] = e_re - o_re;
+                odd_im[k] = e_im - o_im;
             }
-            i += len;
         }
         len <<= 1;
     }
